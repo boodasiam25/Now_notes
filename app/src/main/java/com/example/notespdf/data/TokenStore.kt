@@ -13,8 +13,8 @@ class TokenStore(context: Context) {
         context,
         "notes_secure_prefs",
         masterKey,
-        EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_AES_GCM,
-        EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_AES_GCM
+        EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
+        EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM
     )
 
     fun saveToken(token: String) = prefs.edit().putString("jwt_token", token).apply()
