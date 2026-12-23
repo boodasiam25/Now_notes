@@ -1,213 +1,413 @@
 package com.example.notespdf
 
+import android.Manifest
+import android.app.Activity
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.graphics.Bitmap
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
+import android.print.PrintAttributes
+import android.print.PrintManager
+import android.view.Gravity
 import android.widget.Button
-import android.widget.EditText
+import android.widget.HorizontalScrollView
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
-import androidx.lifecycle.lifecycleScope
-import com.example.notespdf.data.NotesRepository
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
+import androidx.core.content.ContextCompat
+import com.example.notespdf.pdf.PdfEngine
+import com.example.notespdf.pdf.PdfSession
+import java.io.File
 
 class MainActivity : AppCompatActivity() {
 
-    private lateinit var repo: NotesRepository
-    private lateinit var statusText: TextView
-    private lateinit var outputText: TextView
+    private var accountId: String = "LOCAL_DOC"
+    private var accountName: String = "مستند محلي"
+    private var targetFolder: String = "local"
 
-    private val pickFileLauncher = registerForActivityResult(
-        ActivityResultContracts.GetContent()
-    ) { uri: Uri? ->
-        if (uri == null) return@registerForActivityResult
-        uploadSelectedUri(uri)
-    }
+    private val stagedImages = mutableListOf<Uri>()
+    private var currentSession: PdfSession? = null
+    private var currentPageIndex: Int = 0
+    private var currentZoom: Float = 1.0f
+    private var currentRotation: Int = 0
+    private var currentPreviewBitmap: Bitmap? = null
+
+    private lateinit var tvHeader: TextView
+    private lateinit var tvPageInfo: TextView
+    private lateinit var ivViewer: ImageView
+
+    private val imagePermissionLauncher =
+        registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+            if (granted) {
+                pickImagesLauncher.launch("image/*")
+            } else {
+                Toast.makeText(this, "يلزم إذن الصور فقط لتحويل صور الحساب إلى PDF", Toast.LENGTH_SHORT).show()
+            }
+        }
+
+    private val pickImagesLauncher =
+        registerForActivityResult(ActivityResultContracts.GetMultipleContents()) { uris ->
+            if (uris.isEmpty()) return@registerForActivityResult
+            stagedImages.clear()
+            stagedImages.addAll(uris)
+            generateAndOpenPdf(stagedImages, "${accountId}_pdf")
+        }
+
+    private val openPdfLauncher =
+        registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+            uri ?: return@registerForActivityResult
+            runCatching {
+                contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            val copied = PdfEngine.copyPickedPdfToCache(this, uri, accountId)
+            if (copied != null) {
+                openPdfFile(copied)
+            } else {
+                Toast.makeText(this, "تعذر فتح ملف PDF", Toast.LENGTH_SHORT).show()
+            }
+        }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        repo = NotesRepository(this)
 
-        val emailInput = EditText(this).apply {
-            hint = "Email"
-            setText("test1@example.com")
-        }
-        val passwordInput = EditText(this).apply {
-            hint = "Password"
-            setText("Password123!")
-        }
-        val titleInput = EditText(this).apply {
-            hint = "عنوان الملاحظة"
-        }
-        val contentInput = EditText(this).apply {
-            hint = "محتوى الملاحظة"
+        intent?.let { incoming ->
+            incoming.getStringExtra("EXTRA_ACCOUNT_ID")?.let { accountId = it }
+            incoming.getStringExtra("EXTRA_ACCOUNT_NAME")?.let { accountName = it }
+            incoming.getStringExtra("EXTRA_TARGET_FOLDER")?.let { targetFolder = it }
         }
 
-        statusText = TextView(this).apply {
-            text = if (repo.hasToken()) "الحالة: مسجل دخول (JWT محفوظ)" else "الحالة: غير مسجل"
-            setPadding(0, 16, 0, 16)
+        tvHeader = TextView(this).apply {
+            text = "Now Notes PDF • $accountName ($accountId)\nالمسار: $targetFolder"
+            textSize = 15f
+            setPadding(0, 0, 0, 16)
         }
 
-        val loginBtn = Button(this).apply { text = "تسجيل دخول" }
-        val registerBtn = Button(this).apply { text = "حساب جديد" }
-        val addNoteBtn = Button(this).apply { text = "حفظ ملاحظة" }
-        val refreshBtn = Button(this).apply { text = "تحديث الملاحظات والمرفقات" }
-        val pickFileBtn = Button(this).apply { text = "اختيار ورفع ملف (PDF/TXT)" }
-        val logoutBtn = Button(this).apply { text = "خروج" }
-
-        outputText = TextView(this).apply {
-            text = ""
-            setPadding(0, 24, 0, 24)
+        tvPageInfo = TextView(this).apply {
+            text = "لا يوجد ملف مفتوح"
+            gravity = Gravity.CENTER
+            textSize = 14f
+            setPadding(0, 12, 0, 12)
         }
 
-        val layout = LinearLayout(this).apply {
+        val btnPickImages = Button(this).apply {
+            text = "صور → PDF (إذن الصور فقط)"
+            setOnClickListener { requestImagesPermissionAndPick() }
+        }
+
+        val btnOpenPdf = Button(this).apply {
+            text = "فتح PDF من الجهاز"
+            setOnClickListener { openPdfLauncher.launch(arrayOf("application/pdf")) }
+        }
+
+        val btnRecent = Button(this).apply {
+            text = "الملفات الأخيرة / دمج"
+            setOnClickListener { showRecentPdfsDialog() }
+        }
+
+        val btnManageImages = Button(this).apply {
+            text = "ترتيب/حذف الصور (${stagedImages.size})"
+            setOnClickListener { showStagedImagesDialog() }
+        }
+
+        val topActionsRow1 = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            addView(btnPickImages)
+            addView(btnOpenPdf)
+        }
+
+        val topActionsRow2 = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            addView(btnRecent)
+            addView(btnManageImages)
+        }
+
+        val btnPrev = Button(this).apply {
+            text = "السابق"
+            setOnClickListener {
+                if (currentPageIndex > 0) {
+                    currentPageIndex--
+                    renderCurrentPage()
+                }
+            }
+        }
+
+        val btnNext = Button(this).apply {
+            text = "التالي"
+            setOnClickListener {
+                val maxPage = (currentSession?.pageCount ?: 1) - 1
+                if (currentPageIndex < maxPage) {
+                    currentPageIndex++
+                    renderCurrentPage()
+                }
+            }
+        }
+
+        val btnZoomIn = Button(this).apply {
+            text = "تكبير +"
+            setOnClickListener {
+                currentZoom = (currentZoom + 0.35f).coerceAtMost(3.2f)
+                renderCurrentPage()
+            }
+        }
+
+        val btnZoomOut = Button(this).apply {
+            text = "تصغير -"
+            setOnClickListener {
+                currentZoom = (currentZoom - 0.35f).coerceAtLeast(0.8f)
+                renderCurrentPage()
+            }
+        }
+
+        val btnRotate = Button(this).apply {
+            text = "تدوير 90°"
+            setOnClickListener {
+                currentRotation = (currentRotation + 90) % 360
+                renderCurrentPage()
+            }
+        }
+
+        val controlsBar = HorizontalScrollView(this).apply {
+            addView(
+                LinearLayout(this@MainActivity).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    addView(btnPrev)
+                    addView(btnNext)
+                    addView(btnZoomOut)
+                    addView(btnZoomIn)
+                    addView(btnRotate)
+                }
+            )
+        }
+
+        val btnShare = Button(this).apply {
+            text = "مشاركة PDF"
+            setOnClickListener { shareCurrentPdf() }
+        }
+
+        val btnPrint = Button(this).apply {
+            text = "طباعة"
+            setOnClickListener { printCurrentPdf() }
+        }
+
+        val btnReturnToAdmin = Button(this).apply {
+            text = "إرسال لتطبيق الإدارة"
+            setOnClickListener { returnPdfToAdminApp() }
+        }
+
+        val bottomActions = HorizontalScrollView(this).apply {
+            addView(
+                LinearLayout(this@MainActivity).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    addView(btnReturnToAdmin)
+                    addView(btnShare)
+                    addView(btnPrint)
+                }
+            )
+        }
+
+        ivViewer = ImageView(this).apply {
+            adjustViewBounds = true
+            setBackgroundColor(0xFF1A1C1E.toInt())
+        }
+
+        val viewerScroll = ScrollView(this).apply {
+            addView(
+                HorizontalScrollView(this@MainActivity).apply {
+                    addView(ivViewer)
+                }
+            )
+        }
+
+        val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(32, 32, 32, 32)
-            addView(statusText)
-            addView(emailInput)
-            addView(passwordInput)
-            addView(loginBtn)
-            addView(registerBtn)
-            addView(titleInput)
-            addView(contentInput)
-            addView(addNoteBtn)
-            addView(refreshBtn)
-            addView(pickFileBtn)
-            addView(logoutBtn)
-            addView(outputText)
+            setPadding(24, 64, 24, 24)
+            addView(tvHeader)
+            addView(topActionsRow1)
+            addView(topActionsRow2)
+            addView(controlsBar)
+            addView(tvPageInfo)
+            addView(bottomActions)
+            addView(viewerScroll, LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                0,
+                1f
+            ))
         }
 
-        setContentView(ScrollView(this).apply { addView(layout) })
+        setContentView(root)
 
-        loginBtn.setOnClickListener {
-            runIo(
-                action = {
-                    val ok = repo.login(
-                        emailInput.text.toString().trim(),
-                        passwordInput.text.toString()
-                    )
-                    if (!ok) error("لم يتم استلام JWT")
-                    "تم تسجيل الدخول"
-                },
-                onSuccess = { msg ->
-                    statusText.text = "الحالة: مسجل دخول (JWT محفوظ)"
-                    toast(msg)
-                    loadNotesAndAttachments()
-                }
-            )
+        PdfEngine.listRecentPdfs(this).firstOrNull()?.let { openPdfFile(it) }
+    }
+
+    private fun requestImagesPermissionAndPick() {
+        val perm = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            Manifest.permission.READ_MEDIA_IMAGES
+        } else {
+            Manifest.permission.READ_EXTERNAL_STORAGE
         }
-
-        registerBtn.setOnClickListener {
-            runIo(
-                action = {
-                    val email = emailInput.text.toString().trim()
-                    val ok = repo.register(
-                        email = email,
-                        password = passwordInput.text.toString(),
-                        displayName = email.substringBefore("@").ifBlank { "User" }
-                    )
-                    if (!ok) error("فشل إنشاء الحساب")
-                    "تم إنشاء الحساب وتسجيل الدخول"
-                },
-                onSuccess = { msg ->
-                    statusText.text = "الحالة: مسجل دخول (JWT محفوظ)"
-                    toast(msg)
-                    loadNotesAndAttachments()
-                }
-            )
-        }
-
-        addNoteBtn.setOnClickListener {
-            val title = titleInput.text.toString().trim()
-            val content = contentInput.text.toString().trim()
-            if (title.isEmpty()) {
-                toast("اكتب عنوان الملاحظة أولًا")
-                return@setOnClickListener
-            }
-            runIo(
-                action = {
-                    repo.addNote(title, content)
-                    "تم حفظ الملاحظة"
-                },
-                onSuccess = { msg ->
-                    titleInput.text.clear()
-                    contentInput.text.clear()
-                    toast(msg)
-                    loadNotesAndAttachments()
-                }
-            )
-        }
-
-        refreshBtn.setOnClickListener { loadNotesAndAttachments() }
-
-        pickFileBtn.setOnClickListener {
-            pickFileLauncher.launch("*/*")
-        }
-
-        logoutBtn.setOnClickListener {
-            repo.logout()
-            statusText.text = "الحالة: غير مسجل"
-            outputText.text = ""
-            toast("تم تسجيل الخروج")
-        }
-
-        if (repo.hasToken()) {
-            loadNotesAndAttachments()
+        if (ContextCompat.checkSelfPermission(this, perm) == PackageManager.PERMISSION_GRANTED) {
+            pickImagesLauncher.launch("image/*")
+        } else {
+            imagePermissionLauncher.launch(perm)
         }
     }
 
-    private fun uploadSelectedUri(uri: Uri) {
-        runIo(
-            action = {
-                val ok = repo.uploadUri(uri)
-                if (!ok) error("تعذر قراءة الملف المختار")
-                "تم رفع الملف إلى Backblaze B2"
-            },
-            onSuccess = { msg ->
-                toast(msg)
-                loadNotesAndAttachments()
-            }
-        )
+    private fun generateAndOpenPdf(images: List<Uri>, title: String) {
+        val file = PdfEngine.createPdfFromImages(this, images, accountId, title)
+        openPdfFile(file)
+        Toast.makeText(this, "تم إنشاء ${file.name}", Toast.LENGTH_SHORT).show()
     }
 
-    private fun loadNotesAndAttachments() {
-        runIo(
-            action = {
-                val notes = repo.fetchNotes()
-                val attachments = repo.fetchAttachments()
-                buildString {
-                    appendLine("=== الملاحظات (${notes.size}) ===")
-                    notes.forEach { n ->
-                        appendLine("- ${n.title.orEmpty()}: ${n.content.orEmpty()}")
+    private fun openPdfFile(file: File) {
+        currentSession?.close()
+        val session = PdfEngine.openSession(file) ?: return
+        currentSession = session
+        currentPageIndex = 0
+        currentZoom = 1.0f
+        currentRotation = 0
+        renderCurrentPage()
+    }
+
+    private fun renderCurrentPage() {
+        val session = currentSession ?: return
+        currentPreviewBitmap?.recycle()
+        val bmp = session.renderPage(currentPageIndex, currentZoom, currentRotation)
+        currentPreviewBitmap = bmp
+        ivViewer.setImageBitmap(bmp)
+        tvPageInfo.text = "${session.file.name} • صفحة ${currentPageIndex + 1} / ${session.pageCount} • ${(currentZoom * 100).toInt()}%"
+    }
+
+    private fun showStagedImagesDialog() {
+        if (stagedImages.isEmpty()) {
+            Toast.makeText(this, "لا توجد صور مضافة حاليًا", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val labels = stagedImages.mapIndexed { idx, uri -> "صورة ${idx + 1}: ${uri.lastPathSegment ?: uri}" }.toTypedArray()
+        AlertDialog.Builder(this)
+            .setTitle("إدارة صور التحويل (اضغط لحذف صورة)")
+            .setItems(labels) { _, which ->
+                stagedImages.removeAt(which)
+                if (stagedImages.isNotEmpty()) {
+                    generateAndOpenPdf(stagedImages, "${accountId}_pdf")
+                } else {
+                    Toast.makeText(this, "تم تفريغ قائمة الصور", Toast.LENGTH_SHORT).show()
+                }
+            }
+            .setPositiveButton("إعادة توليد PDF") { _, _ ->
+                generateAndOpenPdf(stagedImages, "${accountId}_pdf")
+            }
+            .setNegativeButton("إغلاق", null)
+            .show()
+    }
+
+    private fun showRecentPdfsDialog() {
+        val files = PdfEngine.listRecentPdfs(this)
+        if (files.isEmpty()) {
+            Toast.makeText(this, "لا توجد ملفات PDF محفوظة", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val names = files.map { "${it.name} (${(it.length() / 1024).coerceAtLeast(1)} KB)" }.toTypedArray()
+        AlertDialog.Builder(this)
+            .setTitle("الملفات الأخيرة (فتح أو دمج أول ملفين)")
+            .setItems(names) { _, which -> openPdfFile(files[which]) }
+            .setPositiveButton("دمج أحدث ملفين") { _, _ ->
+                if (files.size < 2) {
+                    Toast.makeText(this, "يلزم ملفان على الأقل للدمج", Toast.LENGTH_SHORT).show()
+                } else {
+                    PdfEngine.mergePdfs(this, files.take(2), accountId)?.let { openPdfFile(it) }
+                }
+            }
+            .setNegativeButton("إغلاق", null)
+            .show()
+    }
+
+    private fun shareCurrentPdf() {
+        val file = currentSession?.file ?: run {
+            Toast.makeText(this, "افتح ملف PDF أولًا", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val uri = PdfEngine.shareUri(this, file)
+        val shareIntent = Intent(Intent.ACTION_SEND).apply {
+            type = "application/pdf"
+            putExtra(Intent.EXTRA_STREAM, uri)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        startActivity(Intent.createChooser(shareIntent, "مشاركة ملف PDF"))
+    }
+
+    private fun printCurrentPdf() {
+        val file = currentSession?.file ?: run {
+            Toast.makeText(this, "افتح ملف PDF أولًا", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val printManager = getSystemService(PRINT_SERVICE) as PrintManager
+        val adapter = object : android.print.PrintDocumentAdapter() {
+            override fun onLayout(
+                oldAttributes: PrintAttributes?,
+                newAttributes: PrintAttributes?,
+                cancellationSignal: android.os.CancellationSignal?,
+                callback: LayoutResultCallback?,
+                extras: Bundle?
+            ) {
+                if (cancellationSignal?.isCanceled == true) {
+                    callback?.onLayoutCancelled()
+                    return
+                }
+                val info = android.print.PrintDocumentInfo.Builder(file.name)
+                    .setContentType(android.print.PrintDocumentInfo.CONTENT_TYPE_DOCUMENT)
+                    .setPageCount(android.print.PrintDocumentInfo.PAGE_COUNT_UNKNOWN)
+                    .build()
+                callback?.onLayoutFinished(info, true)
+            }
+
+            override fun onWrite(
+                pages: Array<out android.print.PageRange>?,
+                destination: android.os.ParcelFileDescriptor?,
+                cancellationSignal: android.os.CancellationSignal?,
+                callback: WriteResultCallback?
+            ) {
+                if (destination == null) {
+                    callback?.onWriteFailed("تعذر الوصول لوجهة الطباعة")
+                    return
+                }
+                runCatching {
+                    file.inputStream().use { input ->
+                        FileOutputStream(destination.fileDescriptor).use { output -> input.copyTo(output) }
                     }
-                    appendLine()
-                    appendLine("=== المرفقات (${attachments.size}) ===")
-                    attachments.forEach { a ->
-                        appendLine("- ${a.file_name.orEmpty()} (${a.size_bytes ?: 0} bytes)")
-                    }
+                    callback?.onWriteFinished(arrayOf(android.print.PageRange.ALL_PAGES))
+                }.onFailure {
+                    callback?.onWriteFailed(it.message)
                 }
-            },
-            onSuccess = { summary -> outputText.text = summary }
-        )
-    }
-
-    private fun <T> runIo(action: suspend () -> T, onSuccess: (T) -> Unit) {
-        lifecycleScope.launch {
-            try {
-                val result = withContext(Dispatchers.IO) { action() }
-                onSuccess(result)
-            } catch (e: Exception) {
-                toast("خطأ: ${e.message ?: e.javaClass.simpleName}")
             }
         }
+        printManager.print(file.name, adapter, PrintAttributes.Builder().build())
     }
 
-    private fun toast(msg: String) {
-        Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+    private fun returnPdfToAdminApp() {
+        val file = currentSession?.file ?: run {
+            Toast.makeText(this, "أنشئ أو افتح ملف PDF أولًا", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val uri = PdfEngine.shareUri(this, file)
+        val resultIntent = Intent().apply {
+            data = uri
+            putExtra("EXTRA_ACCOUNT_ID", accountId)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        setResult(Activity.RESULT_OK, resultIntent)
+        finish()
+    }
+
+    override fun onDestroy() {
+        currentPreviewBitmap?.recycle()
+        currentSession?.close()
+        super.onDestroy()
     }
 }
